@@ -249,7 +249,7 @@ def repetir_cordura(arch: str, cfg: dict, run_id: str, n_cordura: int = 20) -> d
     """Repite solo la prueba de cordura y la registra en un run `m3-gradcam-<arch>` ya existente.
 
     Los valores nuevos sustituyen a los anteriores (mismas claves `adebayo_*`; MLflow conserva el historial).
-    El run queda con el tag `cordura=v2` (aleatorización en sitio, sin clonar el modelo).
+    El run queda con el tag `cordura=v3` (aleatorización en sitio, sin clonar, y variante sin ReLU).
     """
     import mlflow
 
@@ -259,7 +259,7 @@ def repetir_cordura(arch: str, cfg: dict, run_id: str, n_cordura: int = 20) -> d
     tps = casos[casos.tipo_caso == "TP"].image_id.head(n_cordura)
     cordura = prueba_cordura(modelo, arch, [cargar_imagen(i, arch)[1] for i in tps], CLASES.index("mel"))
     with mlflow.start_run(run_id=run_id):
-        mlflow.set_tag("cordura", "v2")
+        mlflow.set_tag("cordura", "v3")
         mlflow.set_tag("n_cordura", str(len(tps)))
         for (metodo, f), rho in cordura["rho"].items():
             nombre = f"{metodo.replace('+', 'p')}_f{int(f * 100)}"

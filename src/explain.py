@@ -79,8 +79,13 @@ class Explicador:
     def probabilidades(self, x) -> np.ndarray:
         return tf.nn.softmax(self.logits(x)).numpy()
 
-    def mapa(self, x, clase: int, metodo: str = "gradcam") -> np.ndarray:
-        """Mapa (tam×tam, float32, [0, 1]) de la clase `clase` para la imagen ya normalizada `x`."""
+    def mapa(self, x, clase: int, metodo: str = "gradcam", relu: bool = True) -> np.ndarray:
+        """Mapa (tam×tam, float32, [0, 1]) de la clase `clase` para la imagen ya normalizada `x`.
+
+        `relu=False` omite la ReLU final: el mapa conserva las zonas que restan evidencia a la clase
+        (no sale vacío cuando el logit es muy negativo) y se reescala igualmente a [0, 1]. Solo se usa
+        en la prueba de cordura; las figuras llevan siempre `relu=True`.
+        """
         if metodo not in METODOS:
             raise ValueError(f"método desconocido: {metodo}")
         x = self._lote(x)
@@ -96,7 +101,9 @@ class Explicador:
             denom = tf.where(denom != 0.0, denom, tf.ones_like(denom))
             alfa = g2 / denom
             pesos = tf.reduce_sum(alfa * tf.nn.relu(g), axis=(1, 2))
-        cam = tf.nn.relu(tf.reduce_sum(A * pesos[:, None, None, :], axis=-1, keepdims=True))
+        cam = tf.reduce_sum(A * pesos[:, None, None, :], axis=-1, keepdims=True)
+        if relu:
+            cam = tf.nn.relu(cam)
         cam = tf.image.resize(cam, [self.tam, self.tam], method="bilinear")[0, :, :, 0].numpy()
         return _normalizar_mapa(cam)
 
@@ -162,20 +169,23 @@ def prueba_cordura(model: keras.Model, arch: str, imagenes_norm: list[np.ndarray
 
     Devuelve {"rho": {(método, fracción): media}, "vacios": {(método, fracción): n}}. Un mapa
     aleatorizado vacío (todo ceros) no tiene correlación definida: se excluye de la media y se cuenta.
+    Además de los dos métodos, se calcula la variante sin la ReLU final (`<método>_sinrelu`), que no
+    se vacía y permite evaluar Grad-CAM aunque el logit de la clase sea negativo.
     """
     expl = Explicador(model, arch)
     total = n_capas_base_con_pesos(model)
-    originales = {m: [expl.mapa(x, clase, m) for x in imagenes_norm] for m in METODOS}
+    variantes = {m: (m, True) for m in METODOS} | {f"{m}_sinrelu": (m, False) for m in METODOS}
+    originales = {v: [expl.mapa(x, clase, m, relu=r) for x in imagenes_norm] for v, (m, r) in variantes.items()}
     resultado: dict = {"rho": {}, "vacios": {}}
     for f in fracciones:
         k = int(round(f * total))
         with base_aleatorizada(model, semilla, ultimas=k):
-            for metodo in METODOS:
-                rhos = [correlacion_rangos(o, expl.mapa(x, clase, metodo))
-                        for o, x in zip(originales[metodo], imagenes_norm)]
-                validos = [r for r in rhos if r == r]
-                resultado["rho"][(metodo, f)] = float(np.mean(validos)) if validos else float("nan")
-                resultado["vacios"][(metodo, f)] = len(rhos) - len(validos)
+            for v, (metodo, r) in variantes.items():
+                rhos = [correlacion_rangos(o, expl.mapa(x, clase, metodo, relu=r))
+                        for o, x in zip(originales[v], imagenes_norm)]
+                validos = [q for q in rhos if q == q]
+                resultado["rho"][(v, f)] = float(np.mean(validos)) if validos else float("nan")
+                resultado["vacios"][(v, f)] = len(rhos) - len(validos)
     return resultado
 
 

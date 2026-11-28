@@ -112,3 +112,25 @@ def test_superponer_devuelve_uint8():
     img = np.zeros((224, 224, 3), dtype=np.uint8)
     out = superponer(img, np.random.default_rng(0).random((224, 224)))
     assert out.shape == (224, 224, 3) and out.dtype == np.uint8
+
+
+@pytest.mark.parametrize("metodo", METODOS)
+def test_variante_sin_relu_no_se_vacia_aunque_el_logit_sea_negativo(caso, metodo):
+    _, _, expl = caso
+    x = _imagen(3)
+    peor = int(np.argmin(expl.logits(x)))              # logit más negativo: con ReLU el mapa suele quedar vacío
+    m = expl.mapa(x, peor, metodo, relu=False)
+    assert m.shape == (224, 224) and np.isfinite(m).all()
+    assert m.min() >= 0.0 and m.max() <= 1.0 and m.max() > 0.0
+    assert np.array_equal(m, expl.mapa(x, peor, metodo, relu=False))
+
+
+def test_prueba_cordura_incluye_las_variantes_sin_relu():
+    from src.explain import prueba_cordura
+    keras.utils.set_random_seed(0)
+    modelo = build_model("resnet50", weights=None)
+    imagenes = [_imagen(s) for s in range(2)]
+    r = prueba_cordura(modelo, "resnet50", imagenes, 4, fracciones=(0.0, 1.0))
+    assert {m for m, _ in r["rho"]} == {"gradcam", "gradcam++", "gradcam_sinrelu", "gradcam++_sinrelu"}
+    assert r["rho"][("gradcam_sinrelu", 0.0)] == pytest.approx(1.0, abs=1e-4)
+    assert r["vacios"][("gradcam_sinrelu", 1.0)] == 0
