@@ -8,6 +8,7 @@
 > - Casos: todos los FN de melanoma de ResNet50; 30 FN de DenseNet121 y de EfficientNetB0 estratificados por clase asignada (nv / bkl / otras: reparto proporcional con mínimo de 5 por estrato); 30 TP por red. FN y TP por argmax. En las muestras, una imagen por `lesion_id`. Semilla `gradcam.sampling_seed` (42).
 > - Un FN muestra dos filas (clase predicha y `mel`); un TP, una. Con la ReLU, el mapa de una clase con logit muy negativo puede salir vacío: se cuenta en `n_mapas_mel_vacios_*`.
 > - MLflow (`m3-gradcam`): un run `m3-gradcam-<arch>` por red (figuras en `gradcam/<arch>/<FN|TP>/<image_id>.png`, `m3_casos_<arch>.csv`, versión del modelo, cordura de Adebayo) y un run `m3-gradcam-casos` con `m3_casos.csv` consolidado. La anotación manual (`zona_atencion`, `criterios_abcde`, `comentario`) es posterior y no la hace el código.
+> - **Ampliación para OE5** (solo mapas, sin anotación): hasta 10 aciertos y 10 errores por clase distinta de `mel` y red (`gradcam.samples_per_class`), una imagen por `lesion_id`, misma semilla. `src/casos.py: seleccionar_casos_clases`, `lanzar_gradcam_clases`, `publicar_clases`; figuras en `gradcam_clases/<arch>/<clase>/<acierto|error>/`, tablas `m3_clases.csv` y `m3_clases_recuentos.csv` (Drive `TFM/m3/`), runs `m3-gradcam-clases-<arch>` y `m3-gradcam-clases`. Las clases pequeñas (df, vasc) pueden tener menos de 10 errores: se mapean los que haya y el recuento lo documenta.
 
 ## Objetivo
 

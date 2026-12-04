@@ -27,6 +27,8 @@ m2-test-<arch>               p. ej. m2-test-densenet121
 m2-test-v3-<arch>            prueba de la v3, dentro de `m2-evaluacion-test-v3`
 m3-gradcam-<arch>
 m3-gradcam-casos             `m3_casos.csv` consolidado (anotación manual)
+m3-gradcam-clases-<arch>     ampliación OE5: mapas de las clases distintas de `mel` (sin anotación)
+m3-gradcam-clases            `m3_clases.csv` y `m3_clases_recuentos.csv` consolidados
 ```
 
 Las fases 1 y 2 del fine-tuning van en **el mismo run** (`m2-<arch>-s<seed>`). La fase se distingue por el prefijo de la métrica (`f1_` / `f2_`) y el paso es la época acumulada.
@@ -80,6 +82,8 @@ val_specificity_<clase>, val_auc_<clase>, val_ap_<clase>
 | `m2-bootstrap-test` | `bootstrap_test.md`. Run aparte. No modifica los runs `m2-test-*`. |
 | `m3-gradcam-<arch>` | Figuras por caso (`gradcam/<arch>/<FN\|TP>/<image_id>.png`), `m3_casos_<arch>.csv`. Parámetros: versión del modelo y capa. Métricas: cordura de Adebayo |
 | `m3-gradcam-casos` | `m3_casos.csv` (todas las redes, con las columnas de anotación vacías) |
+| `m3-gradcam-clases-<arch>` | Figuras (`gradcam_clases/<arch>/<clase>/<acierto\|error>/<image_id>.png`), `m3_clases_<arch>.csv` y `m3_clases_recuentos_<arch>.csv`. Tags `fase=gradcam-clases`. Métricas: `n_casos`, `dif_max_p`, `n_mapas_real_vacios_*` |
+| `m3-gradcam-clases` | `m3_clases.csv` y `m3_clases_recuentos.csv` (todas las redes; sin columnas de anotación) |
 
 ## 7. Registro de modelos
 

@@ -9,6 +9,10 @@ Casos por red (modelos `ham10000-<arch>@v3-representativo`, predicciones de `m2-
 FN = melanoma real que el argmax no llama melanoma (el mismo criterio que `falsos_negativos_mel.csv`).
 TP = melanoma real que el argmax llama melanoma. En las muestras se toma como máximo una imagen por
 `lesion_id`, para no anotar dos veces la misma lesión. Todo con semilla fija y orden determinista.
+
+Ampliación para OE5 (`seleccionar_casos_clases`, `lanzar_gradcam_clases`): mapas de las seis clases
+distintas de `mel`, hasta 10 aciertos y 10 errores por clase y red (`gradcam.samples_per_class`).
+Solo se generan las figuras; no hay anotación manual y no se mezclan con `m3_casos.csv`.
 """
 from __future__ import annotations
 
@@ -24,6 +28,12 @@ MINIMO_ESTRATO = 5
 SEMILLA_REPRESENTATIVA = {"resnet50": 42, "densenet121": 42, "efficientnetb0": 123}
 COLUMNAS_ANOTACION = ["zona_atencion", "criterios_abcde", "comentario"]
 ZONAS = ("lesión", "borde", "fuera: regla, esquina, pelo, burbuja, tinta", "difusa")
+
+# Ampliación para OE5: mapas de las clases distintas de `mel`, en aciertos y en errores (sin anotación manual).
+CLASES_AMPLIACION = tuple(c for c in CLASES if c != "mel")
+COLUMNAS_CLASES = ["image_id", "lesion_id", "red", "clase_real", "resultado", "clase_predicha",
+                   "p_real", "p_pred", "figura"]
+TOLERANCIA_P = 5e-3                     # diferencia máxima admitida entre la p recalculada y la del CSV
 
 
 def estrato(y_pred: str) -> str:
@@ -110,14 +120,11 @@ def _run_de_prueba(client, cfg: dict, arch: str):
     return candidatos[0]
 
 
-def _preparar(arch: str, cfg: dict):
-    """Comprueba el alias y la semilla, descarga las entradas, elige los casos y carga el modelo."""
-    import keras
-    import mlflow
+def _entradas(arch: str, cfg: dict):
+    """Comprueba el alias y la semilla y descarga las predicciones de la prueba (sin cargar el modelo)."""
     from mlflow.tracking import MlflowClient
 
     from src.evaluation import RUNS_V3
-    from src.explain import CAPAS_CONV, Explicador
     from src.tracking import setup_mlflow
 
     setup_mlflow(cfg)
@@ -133,16 +140,30 @@ def _preparar(arch: str, cfg: dict):
     run_pred = _run_de_prueba(client, cfg, arch)
     pred = pd.read_csv(client.download_artifacts(run_pred.info.run_id, "predicciones_test.csv"))
     fn_csv = pd.read_csv(client.download_artifacts(run_pred.info.run_id, "falsos_negativos_mel.csv"))
-    casos = seleccionar_casos(arch, pred, fn_csv, semilla)
+    return client, version, run_pred, pred, fn_csv, semilla
+
+
+def _modelo(arch: str, cfg: dict):
+    """Carga `ham10000-<arch>@v3-representativo` y crea el explicador de su última capa convolucional."""
+    import keras
+    import mlflow
+
+    from src.explain import CAPAS_CONV, Explicador
 
     keras.backend.clear_session()
-    modelo = mlflow.tensorflow.load_model(f"models:/{nombre_modelo}@v3-representativo")
+    modelo = mlflow.tensorflow.load_model(f"models:/ham10000-{arch}@v3-representativo")
     if not hasattr(modelo, "get_layer"):
         raise RuntimeError("El modelo cargado no es un modelo Keras con capas accesibles.")
     capa = cfg["gradcam"]["last_conv_layer"][arch]
     assert capa == CAPAS_CONV[arch]
-    expl = Explicador(modelo, arch, capa)
+    return modelo, Explicador(modelo, arch, capa), capa
 
+
+def _preparar(arch: str, cfg: dict):
+    """Comprueba el alias y la semilla, descarga las entradas, elige los casos y carga el modelo."""
+    client, version, run_pred, pred, fn_csv, semilla = _entradas(arch, cfg)
+    casos = seleccionar_casos(arch, pred, fn_csv, semilla)
+    modelo, expl, capa = _modelo(arch, cfg)
     return client, version, run_pred, casos, modelo, expl, capa, semilla
 
 
@@ -267,3 +288,168 @@ def repetir_cordura(arch: str, cfg: dict, run_id: str, n_cordura: int = 20) -> d
                 mlflow.log_metric(f"adebayo_rho_{nombre}", rho)
             mlflow.log_metric(f"adebayo_vacios_{nombre}", float(cordura["vacios"][(metodo, f)]))
     return {"arch": arch, "run_id": run_id, "cordura": cordura, "n": len(tps)}
+
+
+# ---------------------------------------------------------------------------
+# Ampliación para OE5: las seis clases distintas de `mel` (solo mapas, sin anotación)
+# ---------------------------------------------------------------------------
+
+def seleccionar_casos_clases(arch: str, pred: pd.DataFrame, semilla: int,
+                             n_acierto: int = 10, n_error: int = 10) -> pd.DataFrame:
+    """Hasta `n_acierto` aciertos y `n_error` errores por clase real distinta de `mel`.
+
+    Acierto = la clase real es la de mayor probabilidad (argmax). Error = no lo es (incluye las imágenes
+    que la red llama `mel`). Una imagen por `lesion_id`, con semilla fija y orden determinista. Si en un
+    grupo hay menos casos de los pedidos, se toman todos. Las imágenes de `mel` no entran: ya están en
+    `seleccionar_casos`, de modo que ambas selecciones no comparten ninguna imagen.
+    """
+    pred = pred.copy()
+    pred["p_real"] = [r[f"p_{r['y_true']}"] for _, r in pred.iterrows()]
+    pred["p_pred"] = [r[f"p_{r['y_pred']}"] for _, r in pred.iterrows()]
+    partes = []
+    for clase in CLASES_AMPLIACION:
+        de_clase = pred[pred.y_true == clase]
+        grupos = (("acierto", de_clase[de_clase.y_pred == clase], n_acierto),
+                  ("error", de_clase[de_clase.y_pred != clase], n_error))
+        for resultado, grupo, n in grupos:
+            if len(grupo) == 0 or n <= 0:
+                continue
+            elegido = _una_por_lesion(grupo, semilla).head(n).sort_values("image_id")
+            partes.append(elegido.assign(resultado=resultado))
+    if not partes:
+        return pd.DataFrame(columns=COLUMNAS_CLASES)
+    casos = pd.concat(partes, ignore_index=True)
+    casos = casos.rename(columns={"y_true": "clase_real", "y_pred": "clase_predicha"}).assign(red=arch)
+    casos["figura"] = ""
+    return casos[COLUMNAS_CLASES].reset_index(drop=True)
+
+
+def tabla_recuentos(pred: pd.DataFrame, casos: pd.DataFrame) -> pd.DataFrame:
+    """Por clase real y resultado: imágenes y lesiones que hay en la prueba y casos seleccionados.
+
+    Es la tabla que dice cuántos aciertos y errores existían de cada clase (p. ej. df y vasc tienen pocos
+    errores) y cuántos se han mapeado.
+    """
+    filas = []
+    for clase in CLASES_AMPLIACION:
+        de_clase = pred[pred.y_true == clase]
+        for resultado, grupo in (("acierto", de_clase[de_clase.y_pred == clase]),
+                                 ("error", de_clase[de_clase.y_pred != clase])):
+            elegidos = casos[(casos.clase_real == clase) & (casos.resultado == resultado)]
+            filas.append({"clase": clase, "resultado": resultado, "imagenes": len(grupo),
+                          "lesiones": int(grupo.lesion_id.nunique()), "seleccionados": len(elegidos)})
+    return pd.DataFrame(filas)
+
+
+def lanzar_gradcam_clases(arch: str, cfg: dict, salida: str | Path = "/content/m3_salida",
+                          autor: str = "christian") -> dict:
+    """Genera las figuras de las clases distintas de `mel` y registra el run `m3-gradcam-clases-<arch>`.
+
+    Mismo modelo, mismas capas y mismos métodos que `lanzar_gradcam`. Las figuras van a
+    `gradcam_clases/<arch>/<clase>/<acierto|error>/<image_id>.png`, carpeta aparte de `gradcam/` para no
+    mezclarlas con los runs del análisis de melanoma. Un acierto lleva una fila (clase real = predicha) y un
+    error dos (clase predicha y clase real). No hay anotación manual.
+    """
+    import keras
+    import matplotlib.pyplot as plt
+    import mlflow
+    import tensorflow as tf
+
+    from src.explain import cargar_imagen, figura_caso
+    from src.tracking import standard_tags
+
+    client, version, run_pred, pred, _, semilla = _entradas(arch, cfg)
+    muestra = cfg["gradcam"]["samples_per_class"]
+    casos = seleccionar_casos_clases(arch, pred, semilla, int(muestra["correct"]), int(muestra["incorrect"]))
+    recuentos = tabla_recuentos(pred, casos)
+    recuentos.insert(0, "red", arch)
+    modelo, expl, capa = _modelo(arch, cfg)
+    nombre_modelo = f"ham10000-{arch}"
+
+    # 1.ª pasada (rápida): comprobar que es el mismo modelo ANTES de generar ninguna figura.
+    cargadas, dif_max = [], 0.0
+    for _, fila in casos.iterrows():
+        uint8, x = cargar_imagen(fila.image_id, arch)
+        p = expl.probabilidades(x)
+        dif_max = max(dif_max,
+                      abs(float(p[CLASES.index(fila.clase_predicha)]) - float(fila.p_pred)),
+                      abs(float(p[CLASES.index(fila.clase_real)]) - float(fila.p_real)))
+        cargadas.append((uint8, x))
+    if dif_max > TOLERANCIA_P:
+        raise RuntimeError(f"{arch}: p recalculada difiere {dif_max:.4f} de la del CSV. "
+                           "No es el mismo modelo o las imágenes no se preparan igual.")
+
+    carpeta = Path(salida) / "gradcam_clases" / arch
+    carpeta.mkdir(parents=True, exist_ok=True)
+    vacios = {"gradcam": 0, "gradcam++": 0}          # mapas de la clase real que salen todo ceros (solo errores)
+    for (i, fila), (uint8, x) in zip(casos.iterrows(), cargadas):
+        etiquetas = [(fila.clase_predicha, CLASES.index(fila.clase_predicha))]
+        if fila.clase_predicha != fila.clase_real:
+            etiquetas.append((fila.clase_real, CLASES.index(fila.clase_real)))
+        filas = [(nombre, {m: expl.mapa(x, k, m) for m in ("gradcam", "gradcam++")})
+                 for nombre, k in etiquetas]
+        if fila.resultado == "error":
+            for m, mapa_real in filas[-1][1].items():
+                vacios[m] += int(mapa_real.max() == 0)
+        titulo = (f"{arch} · {fila.resultado} · real: {fila.clase_real} · {fila.image_id} · "
+                  f"predicha: {fila.clase_predicha} · p(real)={fila.p_real:.3f}")
+        fig = figura_caso(uint8, filas, titulo)
+        ruta = carpeta / fila.clase_real / fila.resultado / f"{fila.image_id}.png"
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(ruta, dpi=110)
+        plt.close(fig)
+        casos.loc[i, "figura"] = f"gradcam_clases/{arch}/{fila.clase_real}/{fila.resultado}/{fila.image_id}.png"
+
+    mlflow.set_experiment(cfg["mlflow"]["experiments"]["m3"])
+    tags = standard_tags(cfg, modulo="m3", fase="gradcam-clases", autor=autor, arch=arch,
+                         seed=SEMILLA_REPRESENTATIVA[arch], modelo_version=version.version,
+                         run_id_modelo=version.run_id, run_id_predicciones=run_pred.info.run_id)
+    with mlflow.start_run(run_name=f"m3-gradcam-clases-{arch}", tags=tags):
+        mlflow.log_params({
+            "layer_name": capa, "metodos": "gradcam,gradcam++", "puntuacion": "logit",
+            "modelo": f"{nombre_modelo}@v3-representativo", "modelo_version": version.version,
+            "semilla_muestreo": semilla, "n_acierto_por_clase": int(muestra["correct"]),
+            "n_error_por_clase": int(muestra["incorrect"]),
+            "tf_version": tf.__version__, "keras_version": keras.__version__,
+        })
+        mlflow.log_metrics({
+            "n_casos": float(len(casos)), "dif_max_p": dif_max,
+            "n_mapas_real_vacios_gradcam": float(vacios["gradcam"]),
+            "n_mapas_real_vacios_gradcampp": float(vacios["gradcam++"]),
+        })
+        mlflow.log_text(casos.to_csv(index=False), f"m3_clases_{arch}.csv")
+        mlflow.log_text(recuentos.to_csv(index=False), f"m3_clases_recuentos_{arch}.csv")
+        mlflow.log_artifacts(str(carpeta), artifact_path=f"gradcam_clases/{arch}")
+        mlflow.set_tag("estado", "final")
+        run_id = mlflow.active_run().info.run_id
+    return {"arch": arch, "run_id": run_id, "casos": casos, "recuentos": recuentos,
+            "modelo_version": version.version, "run_id_modelo": version.run_id,
+            "dif_max_p": dif_max, "vacios": vacios}
+
+
+def publicar_clases(casos: pd.DataFrame, recuentos: pd.DataFrame, resultados: list[dict], cfg: dict,
+                    salida: str | Path, autor: str = "christian") -> str:
+    """Escribe `m3_clases.csv` y `m3_clases_recuentos.csv` y los registra en el run `m3-gradcam-clases`."""
+    import mlflow
+
+    from src.tracking import setup_mlflow, standard_tags
+
+    setup_mlflow(cfg)
+    Path(salida).mkdir(parents=True, exist_ok=True)
+    ruta_casos, ruta_recuentos = Path(salida) / "m3_clases.csv", Path(salida) / "m3_clases_recuentos.csv"
+    casos.to_csv(ruta_casos, index=False)
+    recuentos.to_csv(ruta_recuentos, index=False)
+    mlflow.set_experiment(cfg["mlflow"]["experiments"]["m3"])
+    tags = standard_tags(cfg, modulo="m3", fase="gradcam-clases-resumen", autor=autor)
+    with mlflow.start_run(run_name="m3-gradcam-clases", tags=tags):
+        params = {}
+        for r in resultados:
+            params[f"modelo_version_{r['arch']}"] = r["modelo_version"]
+            params[f"run_id_modelo_{r['arch']}"] = r["run_id_modelo"]
+            params[f"run_id_m3_clases_{r['arch']}"] = r["run_id"]
+        mlflow.log_params(params)
+        mlflow.log_metric("n_casos", float(len(casos)))
+        mlflow.log_artifact(str(ruta_casos))
+        mlflow.log_artifact(str(ruta_recuentos))
+        mlflow.set_tag("estado", "final")
+        return mlflow.active_run().info.run_id
